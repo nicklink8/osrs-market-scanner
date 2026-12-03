@@ -1,0 +1,51 @@
+name: OSRS API Test
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Test live market data
+        run: |
+          python3 - <<'PY'
+          import urllib.request
+          import json
+          import time
+
+          base = "https://prices.runescape.wiki/api/v1/osrs/"
+
+          def fetch(path):
+              req = urllib.request.Request(
+                  base + path,
+                  headers={
+                      "User-Agent": "OSRS Market Scanner github.com/nicklink8/osrs-market-scanner"
+                  }
+              )
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.load(response)
+
+          prices = fetch("latest?id=560")["data"]["560"]
+          print("Death rune live prices:", prices)
+
+          for side in ("high", "low"):
+              age = time.time() - prices[side + "Time"]
+              print(side, "price age:", round(age), "seconds")
+              assert -60 <= age <= 300, "Price not fresh"
+
+          for interval in ("1h", "24h"):
+              history = fetch(
+                  "timeseries?timestep=" + interval + "&id=560"
+              )["data"]
+              assert history, "Missing historical data"
+              print(interval, "historical records:", len(history))
+              print("Latest observation:", history[-1])
+
+          print("PASS: Market data accessible")
+          PY
