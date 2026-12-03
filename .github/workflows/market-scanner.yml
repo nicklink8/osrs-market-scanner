@@ -1,0 +1,170 @@
+name: OSRS Market Scanner
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/market-scanner.yml']
+  schedule:
+    - cron: '17 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: osrs-market-scanner
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Restore alert history
+        uses: actions/cache/restore@v4
+        with:
+          path: .scanner-state.json
+          key: osrs-alerts-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: osrs-alerts-
+      - name: Scan market and notify Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          POSITIONS_JSON: ${{ secrets.POSITIONS_JSON }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, statistics as st, urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+          BASE = 'https://prices.runescape.wiki/api/v1/osrs/'
+          UA = 'OSRS market research (github.com/nicklink8/osrs-market-scanner)'
+          WATCH = ['Death rune','Nature rune','Law rune','Chaos rune','Cosmic rune','Emerald necklace','Diamond necklace','Sapphire','Emerald','Uncut sapphire','Coal','Iron ore','Steel bar','Mithril bar','Mithril ore','Gold bar','Cowhide','Leather','Grapes','Big bones','Limpwurt root','Raw lobster','Raw swordfish','Adamant arrow','Energy potion(4)']
+          path = Path('.scanner-state.json')
+          state = json.loads(path.read_text()) if path.exists() else {'alerts':{},'commissioned':False,'signals':{}}
+          alerts = state['alerts']
+          signals = state.setdefault('signals',{})
+          def save(): path.write_text(json.dumps(state))
+          def notify(message):
+              url = os.environ.get('DISCORD_WEBHOOK_URL','')
+              if not url.startswith('https://discord.com/api/webhooks/'):
+                  raise RuntimeError('Missing or invalid Discord webhook secret')
+              data = json.dumps({'content':message[:1900],'allowed_mentions':{'parse':[]}}).encode()
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,data=data,headers={'Content-Type':'application/json','User-Agent':UA}),timeout=25) as r:
+                      if not 200 <= r.status < 300: raise RuntimeError('Discord delivery failed')
+              except Exception:
+                  raise RuntimeError('Discord delivery failed; check repository secret') from None
+          def fetch(path):
+              req=urllib.request.Request(BASE+path,headers={'User-Agent':UA,'Cache-Control':'no-cache'})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req,timeout=20) as r: return json.load(r)
+                  except (OSError,ValueError):
+                      if attempt==2: raise
+                      time.sleep(3*(attempt+1))
+          def pct(values,p):
+              v=sorted(values); k=(len(v)-1)*p; i=int(k)
+              return v[i]+(v[min(i+1,len(v)-1)]-v[i])*(k-i)
+          def norm(s): return s.lower().replace(' ','')
+          def stamp(t): return datetime.fromtimestamp(t,timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+          def valid(rows,field,volume,end,days):
+              return sorted((r for r in rows if end-days*86400<=r['timestamp']<end and r.get(field) is not None and (r.get(volume) or 0)>0),key=lambda r:r['timestamp'])
+          def tax(p): return min(5000000,p*2//100)
+          def emit(key,msg,signature=None):
+              if key not in alerts or (signature is not None and alerts[key]!=signature):
+                  notify(msg); alerts[key]=signature if signature is not None else True; save()
+          def clear(key): alerts.pop(key,None)
+          try:
+              positions=json.loads(os.environ.get('POSITIONS_JSON') or '[]')
+              assert isinstance(positions,list)
+              for p in positions:
+                  assert p['account'] in ('RC','R') and int(p['quantity'])>0 and int(p['buy_price'])>0 and int(p['target'])>0 and isinstance(p['item'],str)
+              assert len({(p['account'],norm(p['item'])) for p in positions})==len(positions)
+          except Exception:
+              raise RuntimeError('Invalid POSITIONS_JSON; use one position per account and item') from None
+          try:
+              mapping={norm(x['name']):x for x in fetch('mapping') if not x['members']}
+              names=list(dict.fromkeys(norm(n) for n in WATCH+[p['item'] for p in positions]))
+              histories={}; errors=[]
+              now=time.time(); hour=int(now)//3600*3600; day=int(now)//86400*86400
+              for name in names:
+                  item=mapping.get(name)
+                  if not item:
+                      errors.append(name+': not mapped as F2P'); continue
+                  id=str(item['id'])
+                  try:
+                      hourly=fetch('timeseries?timestep=1h&id='+id)['data']
+                      time.sleep(.4)
+                      daily=fetch('timeseries?timestep=24h&id='+id)['data']
+                      week=valid(hourly,'avgLowPrice','lowPriceVolume',hour,7)
+                      month=valid(daily,'avgLowPrice','lowPriceVolume',day,30)
+                      highs=valid(hourly,'avgHighPrice','highPriceVolume',hour,7)
+                      recent=[r for r in hourly if hour-86400<=r['timestamp']<hour]
+                      if len(week)<150 or len(month)<27 or len(highs)<150 or hour-week[-1]['timestamp']>7200 or day-month[-1]['timestamp']>3*86400 or len(recent)<23:
+                          raise ValueError('Insufficient historical coverage')
+                      lo7=[r['avgLowPrice'] for r in week]; lo30=[r['avgLowPrice'] for r in month]
+                      hi7=[r['avgHighPrice'] for r in highs]
+                      p7,p30=pct(lo7,.2),pct(lo30,.2)
+                      target=int(pct(hi7,.5))
+                      vol=sum((r.get('highPriceVolume') or 0)+(r.get('lowPriceVolume') or 0) for r in recent)
+                      stable=st.median(lo7[-24:])>=st.median(lo7[-48:-24])*.99 and st.median(lo30[-7:])>=st.median(lo30[:7])*.97
+                      rebounds=sum(min(lo7[i:i+12])<=p7 and max(lo7[i+12:i+24])>=p7*1.02 for i in range(0,len(lo7)-23,24))
+                      histories[name]=(item,p7,p30,target,vol,stable,rebounds,len(week),len(month),min(lo7),max(lo7),min(lo30),max(lo30),week[-1]['timestamp'],month[-1]['timestamp'])
+                  except Exception as e:
+                      errors.append(item['name']+': '+type(e).__name__)
+                  time.sleep(.4)
+              quotes=fetch('latest')['data']
+              fresh=0; coverage=[]; buy_messages=[]; sell_messages=[]
+              for name,h in histories.items():
+                  item,p7,p30,target,vol,stable,rebounds,n7,n30,l7,h7,l30,h30,t7,t30=h
+                  id=str(item['id']); label=item['name']; q=quotes.get(id,{})
+                  if not all(q.get(s) is not None and q.get(s+'Time') is not None and -60<=time.time()-q[s+'Time']<=300 for s in ('high','low')):
+                      errors.append(label+': quote not fresh'); continue
+                  fresh+=1; low=q['low']; high=q['high']; limit=item.get('limit') or 0
+                  coverage.append(label)
+                  print(json.dumps({'item':label,'high':high,'low':low,'highTime':stamp(q['highTime']),'lowTime':stamp(q['lowTime']),'p20_7':p7,'p20_30':p30,'range7':[l7,h7],'range30':[l30,h30],'samples7':n7,'samples30':n30,'history7_through':stamp(t7),'history30_through':stamp(t30),'volume_completed_hours':vol,'limit':limit,'stable':stable,'rebounds':rebounds,'target':target}))
+                  key='BUY:'+id; holding=[p for p in positions if norm(p['item'])==name]
+                  gain=target-low-tax(target)
+                  qualifies=not holding and 0<low<=10000 and vol>=100000 and limit>0 and low<=min(p7,p30) and stable and rebounds>=2 and gain/low>=.02
+                  if qualifies:
+                      qty=min(215400//low,limit)
+                      if qty>0:
+                          msg=f'**BUY ZONE — {label}**\nBuy {low:,} GP | Target {target:,} GP | Qty {qty:,}\nInvestment {qty*low:,} GP | Tax {qty*tax(target):,} GP | Potential net {qty*gain:,} GP ({gain/low:.2%})\n7d/30d low P20 {p7:.1f}/{p30:.1f}; volume {vol:,}; limit {limit:,}\nQuote {stamp(q["lowTime"])}. Historical recovery not guaranteed. Size uses historical RC bankroll, not confirmed cash.\nhttps://prices.osrs.cloud/item/{id}'
+                          prev=signals.get(id)
+                          changed=prev is None or abs(low-prev['buy'])>=max(2,prev['buy']*.05) or abs(target-prev['target'])>=max(2,prev['target']*.05)
+                          if key not in alerts or changed:
+                              buy_messages.append((key,msg,{'buy':low,'target':target,'time':int(time.time())},id))
+                  else: clear(key)
+                  for p in holding:
+                      cost=int(p['buy_price']); qty=int(p['quantity']); exit_target=int(p['target']); net=high-cost-tax(high)
+                      sellkey='SELL:'+p['account']+':'+id
+                      riskkey='RISK:'+p['account']+':'+id
+                      if high>=exit_target and net>0:
+                          sell_messages.append((sellkey,f'**SELL ZONE — {p["account"]} | {label}**\nQty {qty:,} | Bought {cost:,} GP | Suggested patient sell {high:,} GP\nTax {qty*tax(high):,} GP | Potential net {qty*net:,} GP ({net/cost:.2%})\nQuote {stamp(q["highTime"])}. Fill not guaranteed.\nhttps://prices.osrs.cloud/item/{id}',None))
+                      else: clear(sellkey)
+                      if not stable and low<cost*.95:
+                          sell_messages.append((riskkey,f'**REVIEW HOLDING — {p["account"]} | {label}**\nCurrent low {low:,} GP vs cost {cost:,} GP. Weakening trend; review original trade.',None))
+                      else: clear(riskkey)
+                  # A prior BUY signal is not a confirmed purchase. Send a labelled target alert anyway.
+                  prior=signals.get(id); watchkey='WATCHSELL:'+id
+                  if prior and not holding and high>=prior['target'] and high-prior['buy']-tax(high)>0:
+                      sell_messages.append((watchkey,f'**TARGET REACHED — {label}**\nPrevious buy alert {prior["buy"]:,} GP | Current sell reference {high:,} GP | Target {prior["target"]:,} GP\nIf you bought at that alert, consider a patient sell. No purchase assumed.\nhttps://prices.osrs.cloud/item/{id}',str(prior['time'])))
+              print('Coverage:',fresh,'/',len(names),'fresh;',len(histories),'historical. Issues:',errors)
+              if not state.get('commissioned'):
+                  emit('FIRST_TEST',f'**OSRS scanner connectivity test**\n{fresh}/{len(names)} items verified fresh with historical coverage. Discord delivery works. Full commissioning requires at least 20 fresh items.')
+                  if fresh>=20:
+                      notify(f'**OSRS scanner operational** — {fresh}/{len(names)} items verified fresh with historical data. Hourly BUY/SELL monitoring enabled.'); state['commissioned']=True; save()
+              if fresh<20:
+                  emit('COVERAGE',f'OSRS scanner coverage warning: {fresh}/{len(names)} items verified fresh. Unverified items excluded.')
+              else: clear('COVERAGE')
+              clear('API_FAILURE')
+              for key,msg,sig in sell_messages: emit(key,msg,sig)
+              for key,msg,signal,id in buy_messages:
+                  notify(msg); alerts[key]=True; signals[id]=signal; save()
+              save()
+              if fresh==0: raise RuntimeError('No fresh items verified')
+          except Exception:
+              try: emit('API_FAILURE','OSRS scanner encountered a data or execution failure. No unverified trade signals should be acted on; check GitHub Actions logs.')
+              except Exception: pass
+              save(); raise
+          PY
+      - name: Save alert history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .scanner-state.json
+          key: osrs-alerts-${{ github.run_id }}-${{ github.run_attempt }}
