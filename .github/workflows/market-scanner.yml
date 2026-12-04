@@ -59,6 +59,33 @@ jobs:
           def pct(values,p):
               v=sorted(values); k=(len(v)-1)*p; i=int(k)
               return v[i]+(v[min(i+1,len(v)-1)]-v[i])*(k-i)
+          def recovery(rows, entry, target, end):
+              # Retrospective episodes at today's fixed price levels, not a predictive backtest.
+              # Separate episodes only after price leaves the entry zone. Ignore same-hour highs.
+              horizon=72*3600; observations={r['timestamp']:r for r in rows}
+              episodes=[]; armed=True; start=None
+              for t in sorted(observations):
+                  if t>=end: break
+                  r=observations[t]; lo=r.get('avgLowPrice'); hi=r.get('avgHighPrice')
+                  if start is not None:
+                      if t>start+horizon:
+                          episodes.append((False,None)); start=None
+                      elif t>start and hi is not None and (r.get('highPriceVolume') or 0)>0 and hi>=target:
+                          episodes.append((True,(t-start)/3600)); start=None
+                  if lo is None or not (r.get('lowPriceVolume') or 0): continue
+                  if lo>entry: armed=True
+                  elif armed and start is None:
+                      start=t; armed=False
+              if start is not None and end-start>=horizon: episodes.append((False,None))
+              times=[x[1] for x in episodes if x[0]]
+              total=len(episodes); hits=len(times)
+              return {'hits':hits,'total':total,'pending':int(start is not None and end-start<horizon),
+                      'median_h':st.median(times) if times else None,
+                      'p25_h':pct(times,.25) if times else None,'p75_h':pct(times,.75) if times else None}
+          def recovery_text(r):
+              if r['total']<3 or r['hits']<3:
+                  return f"Uncertain ({r['hits']}/{r['total']} completed episodes hit within 72h; too few successes)"
+              return f"Median {r['median_h']:.0f}h (middle 50% {r['p25_h']:.0f}-{r['p75_h']:.0f}h); {r['hits']}/{r['total']} hit within 72h"
           def norm(s): return s.lower().replace(' ','')
           def stamp(t): return datetime.fromtimestamp(t,timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
           def valid(rows,field,volume,end,days):
@@ -93,37 +120,52 @@ jobs:
                       week=valid(hourly,'avgLowPrice','lowPriceVolume',hour,7)
                       month=valid(daily,'avgLowPrice','lowPriceVolume',day,30)
                       highs=valid(hourly,'avgHighPrice','highPriceVolume',hour,7)
+                      monthhighs=valid(daily,'avgHighPrice','highPriceVolume',day,30)
                       recent=[r for r in hourly if hour-86400<=r['timestamp']<hour]
-                      if len(week)<150 or len(month)<27 or len(highs)<150 or hour-week[-1]['timestamp']>7200 or day-month[-1]['timestamp']>3*86400 or len(recent)<23:
+                      if len(week)<150 or len(month)<27 or len(highs)<150 or len(monthhighs)<27 or hour-week[-1]['timestamp']>7200 or day-month[-1]['timestamp']>3*86400 or len(recent)<23:
                           raise ValueError('Insufficient historical coverage')
                       lo7=[r['avgLowPrice'] for r in week]; lo30=[r['avgLowPrice'] for r in month]
                       hi7=[r['avgHighPrice'] for r in highs]
                       p7,p30=pct(lo7,.2),pct(lo30,.2)
-                      target=int(pct(hi7,.5))
+                      hi30=[r['avgHighPrice'] for r in monthhighs]
+                      target=int(min(pct(hi7,.8),pct(hi30,.8)))
+                      details={'avg_low7':st.mean(lo7),'avg_low30':st.mean(lo30),'avg_high7':st.mean(hi7),'avg_high30':st.mean(hi30),
+                               'peak7':max(hi7),'peak30':max(hi30),'p80_high7':pct(hi7,.8),'p80_high30':pct(hi30,.8),
+                               'p90_high7':pct(hi7,.9),'p90_high30':pct(hi30,.9)}
                       vol=sum((r.get('highPriceVolume') or 0)+(r.get('lowPriceVolume') or 0) for r in recent)
                       stable=st.median(lo7[-24:])>=st.median(lo7[-48:-24])*.99 and st.median(lo30[-7:])>=st.median(lo30[:7])*.97
                       rebounds=sum(min(lo7[i:i+12])<=p7 and max(lo7[i+12:i+24])>=p7*1.02 for i in range(0,len(lo7)-23,24))
-                      histories[name]=(item,p7,p30,target,vol,stable,rebounds,len(week),len(month),min(lo7),max(lo7),min(lo30),max(lo30),week[-1]['timestamp'],month[-1]['timestamp'])
+                      histories[name]=(item,p7,p30,target,vol,stable,rebounds,len(week),len(month),min(lo7),max(lo7),min(lo30),max(lo30),week[-1]['timestamp'],month[-1]['timestamp'],details,hourly)
                   except Exception as e:
                       errors.append(item['name']+': '+type(e).__name__)
                   time.sleep(.4)
               quotes=fetch('latest')['data']
-              fresh=0; coverage=[]; buy_messages=[]; sell_messages=[]
+              fresh=0; coverage=[]; buy_messages=[]; sell_messages=[]; candidates=[]; qualified=0
               for name,h in histories.items():
-                  item,p7,p30,target,vol,stable,rebounds,n7,n30,l7,h7,l30,h30,t7,t30=h
+                  item,p7,p30,target,vol,stable,rebounds,n7,n30,l7,h7,l30,h30,t7,t30,details,hourly=h
                   id=str(item['id']); label=item['name']; q=quotes.get(id,{})
                   if not all(q.get(s) is not None and q.get(s+'Time') is not None and -60<=time.time()-q[s+'Time']<=300 for s in ('high','low')):
                       errors.append(label+': quote not fresh'); continue
                   fresh+=1; low=q['low']; high=q['high']; limit=item.get('limit') or 0
                   coverage.append(label)
-                  print(json.dumps({'item':label,'high':high,'low':low,'highTime':stamp(q['highTime']),'lowTime':stamp(q['lowTime']),'p20_7':p7,'p20_30':p30,'range7':[l7,h7],'range30':[l30,h30],'samples7':n7,'samples30':n30,'history7_through':stamp(t7),'history30_through':stamp(t30),'volume_completed_hours':vol,'limit':limit,'stable':stable,'rebounds':rebounds,'target':target}))
+                  recover=recovery(hourly,low,target,hour)
+                  rec_text=recovery_text(recover)
+                  discount=(1-low/details['avg_low30'])*100 if details['avg_low30'] else 0
+                  print(json.dumps({'item':label,'high':high,'low':low,'highTime':stamp(q['highTime']),'lowTime':stamp(q['lowTime']),'p20_7':p7,'p20_30':p30,'range7':[l7,h7],'range30':[l30,h30],'samples7':n7,'samples30':n30,'history7_through':stamp(t7),'history30_through':stamp(t30),'volume_completed_hours':vol,'limit':limit,'stable':stable,'rebounds':rebounds,'target':target,'historical_sell_zones':details,'recovery':recover,'discount_vs_30d_avg_low_pct':discount}))
                   key='BUY:'+id; holding=[p for p in positions if norm(p['item'])==name]
                   gain=target-low-tax(target)
                   qualifies=not holding and 0<low<=10000 and vol>=100000 and limit>0 and low<=min(p7,p30) and stable and rebounds>=2 and gain/low>=.02
+                  reliable_recovery=recover['total']>=3 and recover['hits']>=3 and recover['hits']/recover['total']>=.6
+                  # Keep the original filters and require measured recovery evidence before sending a buy signal.
+                  # Recovery is price observation timing, NOT actual fill or holding time.
+                  qualifies=qualifies and reliable_recovery and high>=low and target>high
+                  if 0<low<=10000 and vol>=100000 and limit>0 and high>=low and gain/low>=.02 and low<=min(p7,p30):
+                      candidates.append((label,low,target,gain/low,rec_text,qualifies,discount))
                   if qualifies:
+                      qualified+=1
                       qty=min(215400//low,limit)
                       if qty>0:
-                          msg=f'**BUY ZONE — {label}**\nBuy {low:,} GP | Target {target:,} GP | Qty {qty:,}\nInvestment {qty*low:,} GP | Tax {qty*tax(target):,} GP | Potential net {qty*gain:,} GP ({gain/low:.2%})\n7d/30d low P20 {p7:.1f}/{p30:.1f}; volume {vol:,}; limit {limit:,}\nQuote {stamp(q["lowTime"])}. Historical recovery not guaranteed. Size uses historical RC bankroll, not confirmed cash.\nhttps://prices.osrs.cloud/item/{id}'
+                          msg=f'**BUY ZONE — {label}**\nBuy {low:,} GP | Target {target:,} GP | Qty {qty:,}\nInvestment {qty*low:,} GP | Tax {qty*tax(target):,} GP | Potential net {qty*gain:,} GP ({gain/low:.2%})\n30d avg buy {details["avg_low30"]:.1f} GP | Now {discount:.1f}% below average\n7d/30d low P20 {p7:.1f}/{p30:.1f} | 7d/30d observed peak {details["peak7"]}/{details["peak30"]} GP\nNear-peak target: lower of 7d/30d sell P80\nHistorical recovery: {rec_text} (price only, not fill time)\nVolume {vol:,}; limit {limit:,}\nQuote {stamp(q["lowTime"])}. Historical recovery not guaranteed. Size uses historical RC bankroll, not confirmed cash.\nhttps://prices.osrs.cloud/item/{id}'
                           prev=signals.get(id)
                           changed=prev is None or abs(low-prev['buy'])>=max(2,prev['buy']*.05) or abs(target-prev['target'])>=max(2,prev['target']*.05)
                           if key not in alerts or changed:
@@ -155,6 +197,14 @@ jobs:
               for key,msg,sig in sell_messages: emit(key,msg,sig)
               for key,msg,signal,id in buy_messages:
                   notify(msg); alerts[key]=True; signals[id]=signal; save()
+              if os.environ.get('GITHUB_EVENT_NAME')=='workflow_dispatch':
+                  summary=[f'**Manual scan complete** | {fresh}/{len(names)} fresh, {len(histories)} historical | {qualified} qualifying BUY zones | {len(buy_messages)} new BUY alerts']
+                  if candidates:
+                      candidates.sort(key=lambda c:(c[5],c[6]),reverse=True)
+                      for label,low,target,roi,rec,ok,discount in candidates[:5]:
+                          summary.append(f'{label}: {low} → {target} GP ({roi:.1%} net); {discount:.1f}% below avg; {rec}; '+('qualifies' if ok else 'research only / fails filters'))
+                  else: summary.append('No fresh low-zone candidates with at least 2% potential net ROI.')
+                  notify('\n'.join(summary))
               save()
               if fresh==0: raise RuntimeError('No fresh items verified')
           except Exception:
@@ -168,3 +218,4 @@ jobs:
         with:
           path: .scanner-state.json
           key: osrs-alerts-${{ github.run_id }}-${{ github.run_attempt }}
+
