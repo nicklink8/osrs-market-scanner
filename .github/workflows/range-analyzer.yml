@@ -518,5 +518,4 @@ jobs:
                   "No items successfully analyzed."
               )
           PY
-              raise RuntimeError("All historical requests failed.")
-          PY
+       
